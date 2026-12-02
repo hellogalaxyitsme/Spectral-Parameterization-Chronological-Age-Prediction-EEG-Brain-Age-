@@ -52,7 +52,7 @@ def preprocess_tuab_segment(
 
 def main():
     parser = argparse.ArgumentParser(description="Build TUAB 60 s harmonized float32 waveform cache.")
-    parser.add_argument("--metadata-csv", type=Path, required=True, help="CSV with columns: record_id, subject_id, analysis_split, label, age, sex, edf_path, duration_sec")
+    parser.add_argument("--metadata-csv", type=Path, required=True, help="CSV with columns: record_id, subject_id, analysis_split, source_split (optional), label, age, sex, edf_path, duration_sec")
     parser.add_argument("--out-dir", type=Path, default=TUAB_RAW_CACHE_DIR)
     parser.add_argument("--n-segments", type=int, default=3)
     parser.add_argument("--segment-duration", type=float, default=60.0)
@@ -75,6 +75,7 @@ def main():
                 "record_id": rec["record_id"],
                 "subject_id": rec["subject_id"],
                 "analysis_split": rec["analysis_split"],
+                "source_split": rec.get("source_split", "eval" if rec["analysis_split"] == "test" else "train"),
                 "label": rec["label"],
                 "age": rec["age"],
                 "sex": rec["sex"],

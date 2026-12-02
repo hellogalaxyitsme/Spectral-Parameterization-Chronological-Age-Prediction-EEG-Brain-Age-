@@ -24,7 +24,7 @@ Reproducible analysis code for investigating the dissociation between chronologi
 This codebase operates on three publicly available resting-state EEG cohorts (downloaded independently under each repository's data-use agreement):
 
 1. **TUAB v3.0.1** (Temple University Hospital Abnormal EEG Corpus, `01_tcp_ar` archive montage): `https://isip.piconepress.com/projects/tuh_eeg/`
-2. **TDBRAIN V3.1** (Two Decades Brainclinics Research Archive for Insights in Neurophysiology, native BDF archive reference): `https://brainclinics.com/resources/`
+2. **TDBRAIN V3.1** (Two Decades Brainclinics Research Archive for Insights in Neurophysiology, archive-distributed reference): `https://brainclinics.com/resources/`
 3. **LEMON (MPI-Leipzig Mind-Brain-Body EEG)**: `http://fcon_1000.projects.nitrc.org/indi/retro/MPI_LEMON.html` (preprocessed resting-state EEG derivatives, NEMAR `nm000179`, distributed as condition-separated `.fif` files after common-average referencing and ICA cleaning)
 
 ## Setup
@@ -52,6 +52,9 @@ Run each stage sequentially from the repository root:
 
 ```bash
 # 0. Build harmonized 60 s 100 Hz TUAB waveform cache from TUAB v3.0.1 EDF files
+#    tuab_metadata.csv indexes TUAB edf/{train,eval}/{normal,abnormal}/01_tcp_ar/*.edf with columns:
+#    record_id, subject_id, analysis_split (train/val from subject-level 85/15 split of official train; test from official eval),
+#    source_split (train/eval), label (normal/abnormal), age, sex (parsed from EDF headers), edf_path, duration_sec.
 python -m src.build_tuab_raw_cache --metadata-csv /path/to/tuab_metadata.csv
 
 # 1. Extract harmonized 60 s fixed/knee spectral features and undecomposed baselines on TUAB

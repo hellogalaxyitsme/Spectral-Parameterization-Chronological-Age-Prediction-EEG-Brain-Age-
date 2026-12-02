@@ -12,13 +12,9 @@ import torch
 import torch.nn as nn
 from scipy import stats
 from scipy.signal import welch
-from sklearn.ensemble import RandomForestRegressor
-from sklearn.impute import SimpleImputer
-from sklearn.linear_model import LogisticRegression, RidgeCV
+from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import mean_absolute_error, roc_auc_score
 from sklearn.model_selection import StratifiedKFold
-from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import StandardScaler
 from torch.utils.data import DataLoader, Dataset
 
 from config import TUAB_RAW_CACHE_DIR, WORKSPACE_DIR
@@ -44,25 +40,11 @@ def set_seed(seed: int):
     torch.cuda.manual_seed_all(seed)
 
 
-def make_no_indicator_pipeline(est_name: str, n_jobs: int = 6) -> Pipeline:
-    """Build regression pipeline without binary missingness indicators (add_indicator=False)."""
-    if est_name == "ridge":
-        est = RidgeCV(alphas=np.logspace(-2, 4, 25))
-    elif est_name == "rf":
-        est = RandomForestRegressor(
-            n_estimators=300,
-            min_samples_leaf=4,
-            max_features="sqrt",
-            random_state=RANDOM_STATE,
-            n_jobs=n_jobs,
-        )
-    else:
-        raise ValueError(f"Unsupported estimator for no-indicator sensitivity: {est_name}")
-    return Pipeline([
-        ("imp", SimpleImputer(strategy="median", add_indicator=False)),
-        ("sc", StandardScaler()),
-        ("reg", est),
-    ])
+def make_no_indicator_pipeline(est_name: str, n_jobs: int = 6):
+    """Clone the primary regression pipeline, toggling only add_indicator=False while keeping clipping and target scaling."""
+    pipe = make_reg_pipeline(est_name, n_jobs=n_jobs)
+    pipe.set_params(regressor__imputer__add_indicator=False)
+    return pipe
 
 
 def pair_bootstrap_auc_ci(case_vals: np.ndarray, ctrl_vals: np.ndarray, n_boot: int = 2000, seed: int = 20260613):
