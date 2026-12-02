@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+data/
+workspace/
+*.npy
+*.npz
+*.pkl
+*.pt
+*.pth
+*.csv
+*.parquet
+*.json
+.DS_Store
