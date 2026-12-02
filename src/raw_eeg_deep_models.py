@@ -452,7 +452,7 @@ def main():
     meta = json.loads((args.cache_dir / "tuab_raw_cache_metadata.json").read_text())
     shape = tuple(int(v) for v in meta["shape"])
     cache_path = args.cache_dir / "tuab_raw_segments_float32.dat"
-    seg_df = pd.read_csv(args.cache_dir / "e6_segment_index.csv")
+    seg_df = pd.read_csv(args.cache_dir / "tuab_segment_index.csv")
     ch21 = np.arange(21, dtype=np.int64)
     ch19 = np.arange(19, dtype=np.int64)
 

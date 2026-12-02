@@ -619,7 +619,7 @@ def run_part3_epoch_trajectory(tuab_sub_scores: dict):
     meta = json.loads((cache_dir / "tuab_raw_cache_metadata.json").read_text())
     shape = tuple(int(v) for v in meta["shape"])
     cache_path = cache_dir / "tuab_raw_segments_float32.dat"
-    seg_df = pd.read_csv(cache_dir / "e6_segment_index.csv")
+    seg_df = pd.read_csv(cache_dir / "tuab_segment_index.csv")
     ch21 = np.arange(21, dtype=np.int64)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 

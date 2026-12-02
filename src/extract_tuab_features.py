@@ -230,7 +230,7 @@ def main():
     shape = tuple(int(v) for v in meta["shape"])
     sfreq = float(meta["target_sfreq"])
     cache_path = str(args.cache_dir / "tuab_raw_segments_float32.dat")
-    seg_df = pd.read_csv(args.cache_dir / "e6_segment_index.csv")
+    seg_df = pd.read_csv(args.cache_dir / "tuab_segment_index.csv")
     seg_df["seg_row_idx"] = np.arange(len(seg_df), dtype=int)
 
     tasks = []

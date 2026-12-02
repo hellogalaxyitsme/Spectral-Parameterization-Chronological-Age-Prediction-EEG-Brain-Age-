@@ -9,22 +9,23 @@ Reproducible analysis code for investigating the dissociation between chronologi
 ├── config.py                              # Environment-variable path configuration
 ├── requirements.txt                       # Python dependencies
 └── src/
+    ├── build_tuab_raw_cache.py            # Harmonized 60 s 100 Hz 21-channel TUAB waveform cache builder
     ├── extract_tuab_features.py           # Harmonized 60 s spectral parameterization (TUAB)
     ├── extract_external_cohorts.py        # Harmonized feature & raw cache extraction (TDBRAIN V3.1, LEMON)
     ├── tuab_spectral_models.py            # Tabular normative models, 5-fold CV, DeLong, permutation, anomaly & supervised baselines
     ├── external_cohort_validation.py      # Zero-shot lifespan transfer, native TDBRAIN validation, EC/EO stability
     ├── raw_eeg_deep_models.py             # Four raw-EEG deep architectures, 72-run training-regime perturbations, 1/f whitening
     ├── ablation_and_epoch_alignment.py    # Knee-parameter ablations, sex/age (+/-5 yr) matching, symmetric TDBRAIN CV, epoch alignment
-    └── sensitivity_and_sham_controls.py   # Knee identifiability, offset-invariant checks, direct spectral baselines, sham-controlled whitening
+    └── sensitivity_and_sham_controls.py   # Knee identifiability, no-indicator checks, direct spectral baselines, magnitude-matched sham whitening
 ```
 
 ## Public Datasets
 
 This codebase operates on three publicly available resting-state EEG cohorts (downloaded independently under each repository's data-use agreement):
 
-1. **TUAB v3.0.1** (Temple University Hospital Abnormal EEG Corpus): `https://isip.piconepress.com/projects/tuh_eeg/`
-2. **TDBRAIN V3.1** (Two Decades Brainclinics Research Archive for Insights in Neurophysiology): `https://brainclinics.com/resources/`
-3. **LEMON (MPI-Leipzig Mind-Brain-Body EEG)**: `https://fcp-indi.github.io/docs/latest/user/lemon` (preprocessed EEG archive via MPI-Leipzig / NEMAR `nm000221`)
+1. **TUAB v3.0.1** (Temple University Hospital Abnormal EEG Corpus, `01_tcp_ar` archive montage): `https://isip.piconepress.com/projects/tuh_eeg/`
+2. **TDBRAIN V3.1** (Two Decades Brainclinics Research Archive for Insights in Neurophysiology, native BDF archive reference): `https://brainclinics.com/resources/`
+3. **LEMON (MPI-Leipzig Mind-Brain-Body EEG)**: `http://fcon_1000.projects.nitrc.org/indi/retro/MPI_LEMON.html` (preprocessed resting-state EEG derivatives, NEMAR `nm000179`, distributed as condition-separated `.fif` files after common-average referencing and ICA cleaning)
 
 ## Setup
 
@@ -50,6 +51,9 @@ export LEMON_META_TSV=/path/to/lemon_participants.tsv
 Run each stage sequentially from the repository root:
 
 ```bash
+# 0. Build harmonized 60 s 100 Hz TUAB waveform cache from TUAB v3.0.1 EDF files
+python -m src.build_tuab_raw_cache --metadata-csv /path/to/tuab_metadata.csv
+
 # 1. Extract harmonized 60 s fixed/knee spectral features and undecomposed baselines on TUAB
 python -m src.extract_tuab_features --workers 8
 
@@ -68,12 +72,12 @@ python -m src.raw_eeg_deep_models --device cuda
 # 6. Run knee-parameter ablations, sex/age (+/-5 yr) matched-pair tests, symmetric TDBRAIN CV, and epoch alignment
 python -m src.ablation_and_epoch_alignment --device cuda
 
-# 7. Run knee-identifiability checks, offset-invariant sensitivity, direct spectral baselines, and sham-controlled whitening
+# 7. Run knee-identifiability, no-indicator checks, direct spectral baselines, and magnitude-matched sham whitening
 python -m src.sensitivity_and_sham_controls --device cuda
 ```
 
 ## Preprocessing and Modeling Summary
 
-- **Signal harmonization:** 100 Hz resampling, average reference, 1--45 Hz zero-phase FIR bandpass filtering, standardized 60 s segments across canonical 10--20 scalp channels (21 channels on TUAB, 19 shared for TUAB--TDBRAIN, 18 shared for LEMON).
-- **Spectral parameterization:** Welch PSD (4 s Hann windows, 50% overlap) parameterized over 1--45 Hz via `specparam` in both fixed mode (offset, exponent) and knee mode (offset, knee parameter, knee frequency, exponent), alongside periodic oscillatory peak descriptors and undecomposed bandpower and 2 Hz log-PSD baselines.
-- **Leakage prevention:** All normative regressors, training-fold Winsorizers, feature imputers, and age-bias corrections are fit strictly on normal/healthy training and validation subjects with zero subject overlap across splits.
+- **Signal harmonization:** Zero-phase FIR bandpass filtering (1--45 Hz) precedes MNE FFT resampling (`npad="auto"`) to 100 Hz (attenuating 50/60 Hz line power without a separate post-resampling notch), retaining each archive's distributed reference, followed by `[-500, 500]` uV clipping and 60 s segmentation across canonical 10--20 scalp channels (21 channels on TUAB, 19 shared for TUAB--TDBRAIN, 18 shared for LEMON). Missing channels (up to 4 in LEMON `.fif`) are zero-filled in raw waveform caches and stored as `NaN` (imputed from training-fold medians) in tabular spectral tables.
+- **Spectral parameterization:** Welch PSDs (4 s Hann windows, 50% overlap) are parameterized per channel and 60 s segment over 1--45 Hz via `specparam` (`peak_width_limits=(1.0, 8.0)`, `max_n_peaks=6`, `min_peak_height=0.05`) in fixed and knee modes, then averaged per recording, alongside 16 conventional bandpower descriptors per channel (336 total) and 2 Hz log-PSD bins (462 total).
+- **Validation hygiene:** All normative regressors, training-fold Winsorizers, feature imputers, and age-bias corrections are fit strictly on normal/healthy training and independent validation subjects with zero evaluation-subject overlap.

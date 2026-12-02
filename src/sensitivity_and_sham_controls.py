@@ -12,12 +12,16 @@ import torch
 import torch.nn as nn
 from scipy import stats
 from scipy.signal import welch
-from sklearn.linear_model import LogisticRegression
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression, RidgeCV
 from sklearn.metrics import mean_absolute_error, roc_auc_score
 from sklearn.model_selection import StratifiedKFold
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
 from torch.utils.data import DataLoader, Dataset
 
-from config import TUAB_RAW_CACHE_DIR, WORKDIR
+from config import TUAB_RAW_CACHE_DIR, WORKSPACE_DIR
 from src.ablation_and_epoch_alignment import exact_sex_age_match
 from src.external_cohort_validation import normalize_subtype
 from src.raw_eeg_deep_models import SEEDS, build_model, whiten_aperiodic_segment
@@ -38,6 +42,27 @@ def set_seed(seed: int):
     np.random.seed(seed)
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
+
+
+def make_no_indicator_pipeline(est_name: str, n_jobs: int = 6) -> Pipeline:
+    """Build regression pipeline without binary missingness indicators (add_indicator=False)."""
+    if est_name == "ridge":
+        est = RidgeCV(alphas=np.logspace(-2, 4, 25))
+    elif est_name == "rf":
+        est = RandomForestRegressor(
+            n_estimators=300,
+            min_samples_leaf=4,
+            max_features="sqrt",
+            random_state=RANDOM_STATE,
+            n_jobs=n_jobs,
+        )
+    else:
+        raise ValueError(f"Unsupported estimator for no-indicator sensitivity: {est_name}")
+    return Pipeline([
+        ("imp", SimpleImputer(strategy="median", add_indicator=False)),
+        ("sc", StandardScaler()),
+        ("reg", est),
+    ])
 
 
 def pair_bootstrap_auc_ci(case_vals: np.ndarray, ctrl_vals: np.ndarray, n_boot: int = 2000, seed: int = 20260613):
@@ -152,7 +177,7 @@ def run_knee_identifiability_and_unified_5fold(df: pd.DataFrame, out_dir: Path, 
         df_miss[mc] = (~np.isfinite(df_miss[f"{ch}_knee_freq_mean"].to_numpy(float))).astype(float)
         miss_cols.append(mc)
 
-    def eval_5fold(df_in: pd.DataFrame, cols: list[str], est_name: str):
+    def eval_5fold(df_in: pd.DataFrame, cols: list[str], est_name: str, add_indicator: bool = True):
         parts, fold_aucs, fold_maes = [], [], []
         for fold in range(5):
             tr_all = df_in[df_in["cv_fold"] != fold]
@@ -163,7 +188,7 @@ def run_knee_identifiability_and_unified_5fold(df: pd.DataFrame, out_dir: Path, 
             vsubs = set(perm[: max(1, int(round(0.15 * len(perm))))])
             in_tr = tr_n[~tr_n["subject_id"].isin(vsubs)]
             in_va = tr_n[tr_n["subject_id"].isin(vsubs)]
-            pipe = make_reg_pipeline(est_name, n_jobs=n_jobs)
+            pipe = make_reg_pipeline(est_name, n_jobs=n_jobs) if add_indicator else make_no_indicator_pipeline(est_name, n_jobs=n_jobs)
             pipe.fit(in_tr[cols].to_numpy(float), in_tr["age"].to_numpy(float))
             va_bag = pipe.predict(in_va[cols].to_numpy(float)) - in_va["age"].to_numpy(float)
             fn, _ = fit_bias_corrector(in_va["age"].to_numpy(float), va_bag, "linear")
@@ -225,6 +250,45 @@ def run_knee_identifiability_and_unified_5fold(df: pd.DataFrame, out_dir: Path, 
 
     (out_dir / "class_knee_identifiability.json").write_text(json.dumps(knee_summary, indent=2) + "\n")
     pd.DataFrame(rows).to_csv(out_dir / "unified_5fold_sensitivity.csv", index=False)
+
+    ap_per_cols = get_feature_cols(df_pure, "ap_per")
+    ap_per_no_off = [c for c in ap_per_cols if not c.endswith("_aperiodic_offset_mean")]
+    tr_n_off = df[(df["analysis_split"] == "train") & (df["label"] == "normal")].copy()
+    va_n_off = df[(df["analysis_split"] == "val") & (df["label"] == "normal")].copy()
+    te_off = df[df["analysis_split"] == "test"].copy()
+
+    def eval_test_noind(cols: list[str], est_name: str):
+        pipe = make_no_indicator_pipeline(est_name, n_jobs=n_jobs).fit(tr_n_off[cols].to_numpy(float), tr_n_off["age"].to_numpy(float))
+        bfn, _ = fit_bias_corrector(va_n_off["age"].to_numpy(float), pipe.predict(va_n_off[cols].to_numpy(float)) - va_n_off["age"].to_numpy(float), "linear")
+        tp = pipe.predict(te_off[cols].to_numpy(float))
+        tt = te_off[["subject_id", "label", "age", "sex"]].copy()
+        tt["bag"] = (tp - te_off["age"].to_numpy(float)) - bfn(te_off["age"].to_numpy(float))
+        sub = aggregate_strict_subjects(tt, ["bag"]).sort_values("subject_id")
+        yb = (sub["label"] == "abnormal").astype(int).to_numpy()
+        auc, lo, hi = bootstrap_auc_ci(yb, -sub["bag"].to_numpy(float), n_boot=2000)
+        nm = (te_off["label"] == "normal").to_numpy()
+        mae = float(mean_absolute_error(te_off["age"].to_numpy(float)[nm], tp[nm]))
+        return round(mae, 2), round(auc, 4), round(lo, 4), round(hi, 4)
+
+    noind_rows = []
+    for name, d_use, cols, est, do_test in [
+        ("ap_knee__ridge_all", df_pure, knee_cols, "ridge", True),
+        ("ap_knee__ridge_inrange_1_45", d_in, knee_cols, "ridge", False),
+        ("ap_knee__ridge_inrange_r2ge085", d_85, knee_cols, "ridge", False),
+        ("ap_knee__ridge_strict_ge50pct_valid", d_85_strict, knee_cols, "ridge", False),
+        ("knee_fk_only__ridge_all", df_pure, fk_cols, "ridge", True),
+        ("knee_fk_only__ridge_inrange_r2ge085", d_85, fk_cols, "ridge", False),
+        ("ap_knee_no_offset__ridge", df_pure, knee_no_off, "ridge", True),
+        ("ap_per__rf", df_pure, ap_per_cols, "rf", True),
+        ("ap_per_no_offset__rf", df_pure, ap_per_no_off, "rf", True),
+    ]:
+        r = eval_5fold(d_use, cols, est, add_indicator=False)
+        r.update({"model": name, "n_features_exact": len(cols)})
+        if do_test:
+            t_mae, t_auc, t_lo, t_hi = eval_test_noind(cols, est)
+            r.update({"test_mae_noind": t_mae, "test_auc_noind": t_auc, "test_lo": t_lo, "test_hi": t_hi})
+        noind_rows.append(r)
+    pd.DataFrame(noind_rows).to_csv(out_dir / "no_indicator_sensitivity.csv", index=False)
 
 
 def run_direct_baselines_and_matched_demographics(df: pd.DataFrame, out_dir: Path):
@@ -338,22 +402,32 @@ def run_tdbrain_symmetric_matched(td_feat_csv: Path, out_dir: Path, n_jobs: int 
     (out_dir / "tdbrain_symmetric_matched.json").write_text(json.dumps(res, indent=2) + "\n")
 
 
-def sham_spectral_segment(x: np.ndarray, sfreq: float = 100.0, rng_seed: int = 0) -> np.ndarray:
-    """Zero-slope smooth log-frequency spectral perturbation (+/-0.25 log10 power per channel)."""
+def matched_rms_sham_segment(x: np.ndarray, sfreq: float = 100.0, rng_seed: int = 0) -> np.ndarray:
+    """Magnitude-matched zero-slope spectral perturbation matched per channel to 1/f whitening centered RMS."""
     C, T = x.shape
     freqs = np.fft.rfftfreq(T, d=1.0 / sfreq)
     X = np.fft.rfft(x, axis=1)
     mask = (freqs >= 1.0) & (freqs <= 45.0)
     log_f = np.log10(freqs[mask])
     lf_c = log_f - np.mean(log_f)
+    lf_norm = (log_f - log_f[0]) / (log_f[-1] - log_f[0])
+
     rng = np.random.default_rng(rng_seed)
+    phase = rng.uniform(0, 2 * np.pi)
+    base_wave = np.sin(2.0 * np.pi * lf_norm + phase)
+    base_wave = base_wave - np.mean(base_wave)
+    base_wave = base_wave - (np.dot(base_wave, lf_c) / np.dot(lf_c, lf_c)) * lf_c
+    base_rms = float(np.sqrt(np.mean(base_wave ** 2)))
+    unit_wave = base_wave / max(base_rms, 1e-8)
+
     X_out = X.copy()
     for c in range(C):
-        phase = rng.uniform(0, 2 * np.pi)
-        mod = 0.25 * np.sin(2.0 * np.pi * (log_f - log_f[0]) / (log_f[-1] - log_f[0]) + phase)
-        mod = mod - np.mean(mod)
-        mod = mod - (np.dot(mod, lf_c) / np.dot(lf_c, lf_c)) * lf_c
-        X_out[c, mask] = X[c, mask] * (10.0 ** (0.5 * mod))
+        mag2 = np.maximum(np.abs(X[c, mask]) ** 2, 1e-12)
+        log_p = np.log10(mag2)
+        slope, _ = np.polyfit(log_f, log_p, 1)
+        target_rms = float(np.sqrt(np.mean((slope * lf_c) ** 2)))
+        mod_log10_power = target_rms * unit_wave
+        X_out[c, mask] = X[c, mask] * (10.0 ** (0.5 * mod_log10_power))
     return np.fft.irfft(X_out, n=T, axis=1).astype(np.float32)
 
 
@@ -381,14 +455,14 @@ class PerturbedMemmapDataset(Dataset):
         if self.mode == "whiten":
             x = whiten_aperiodic_segment(x, sfreq=100.0)
         elif self.mode == "sham":
-            x = sham_spectral_segment(x, sfreq=100.0, rng_seed=20260613 + sidx)
+            x = matched_rms_sham_segment(x, sfreq=100.0, rng_seed=20260613 + sidx)
         x = (x - self.ch_mean) / self.ch_std
         y = (self.ages[i] - self.t_mean) / self.t_std
         return torch.from_numpy(x), torch.tensor(y, dtype=torch.float32)
 
 
 def run_paired_whitening_and_sham(tuab_feat_csv: Path, cache_dir: Path, out_dir: Path, device: torch.device):
-    """Quantify Welch PSD/peak preservation and run direct paired intact/whitened/sham epoch-2 comparisons."""
+    """Quantify Welch PSD/peak preservation and run direct paired intact/whitened/matched-sham epoch-2 comparisons."""
     meta = json.loads((cache_dir / "tuab_raw_cache_metadata.json").read_text())
     shape = tuple(meta["shape"])
     cache_path = cache_dir / "tuab_raw_segments_float32.dat"
@@ -405,22 +479,34 @@ def run_paired_whitening_and_sham(tuab_feat_csv: Path, cache_dir: Path, out_dir:
     samp_idx = rng.choice(te_idx, size=min(120, len(te_idx)), replace=False)
 
     p_orig, p_whit, p_sham = [], [], []
-    rms_w, rms_s, ao, aw, bo, bw = [], [], [], [], [], []
+    perch_rms_w, perch_rms_s, chavg_rms_w, chavg_rms_s = [], [], [], []
+    slopes_o, slopes_w, slopes_s = [], [], []
+    ao, aw, bo, bw = [], [], [], []
     for sidx in samp_idx:
         x0 = np.array(mm[sidx], dtype=np.float32)
         xw = whiten_aperiodic_segment(x0, 100.0)
-        xs = sham_spectral_segment(x0, 100.0, rng_seed=20260613 + int(sidx))
+        xs = matched_rms_sham_segment(x0, 100.0, rng_seed=20260613 + int(sidx))
         f, po = welch(x0, fs=100.0, nperseg=400, noverlap=200, axis=1)
         _, pw = welch(xw, fs=100.0, nperseg=400, noverlap=200, axis=1)
         _, ps = welch(xs, fs=100.0, nperseg=400, noverlap=200, axis=1)
         m = (f >= 1.0) & (f <= 45.0)
         fm, lf = f[m], np.log10(f[m])
-        lo = np.mean(np.log10(np.maximum(po[:, m], 1e-12)), axis=0)
-        lw = np.mean(np.log10(np.maximum(pw[:, m], 1e-12)), axis=0)
-        ls = np.mean(np.log10(np.maximum(ps[:, m], 1e-12)), axis=0)
+        lo_c = np.log10(np.maximum(po[:, m], 1e-12))
+        lw_c = np.log10(np.maximum(pw[:, m], 1e-12))
+        ls_c = np.log10(np.maximum(ps[:, m], 1e-12))
+        lo_cc = lo_c - lo_c.mean(axis=1, keepdims=True)
+        lw_cc = lw_c - lw_c.mean(axis=1, keepdims=True)
+        ls_cc = ls_c - ls_c.mean(axis=1, keepdims=True)
+        perch_rms_w.append(float(np.mean(np.sqrt(np.mean((lw_cc - lo_cc) ** 2, axis=1)))))
+        perch_rms_s.append(float(np.mean(np.sqrt(np.mean((ls_cc - lo_cc) ** 2, axis=1)))))
+
+        lo, lw, ls = lo_c.mean(axis=0), lw_c.mean(axis=0), ls_c.mean(axis=0)
         p_orig.append(lo); p_whit.append(lw); p_sham.append(ls)
-        rms_w.append(float(np.sqrt(np.mean(((lw - lw.mean()) - (lo - lo.mean())) ** 2))))
-        rms_s.append(float(np.sqrt(np.mean(((ls - ls.mean()) - (lo - lo.mean())) ** 2))))
+        chavg_rms_w.append(float(np.sqrt(np.mean(((lw - lw.mean()) - (lo - lo.mean())) ** 2))))
+        chavg_rms_s.append(float(np.sqrt(np.mean(((ls - ls.mean()) - (lo - lo.mean())) ** 2))))
+        slopes_o.append(float(-np.polyfit(lf, lo, 1)[0]))
+        slopes_w.append(float(-np.polyfit(lf, lw, 1)[0]))
+        slopes_s.append(float(-np.polyfit(lf, ls, 1)[0]))
         for bl, bh, out_o, out_w in [(8.0, 13.0, ao, aw), (13.0, 30.0, bo, bw)]:
             bm = (fm >= bl) & (fm <= bh)
             out_o.append(float(np.max((lo - np.polyval(np.polyfit(lf, lo, 1), lf))[bm])))
@@ -428,12 +514,17 @@ def run_paired_whitening_and_sham(tuab_feat_csv: Path, cache_dir: Path, out_dir:
 
     pd.DataFrame({
         "freq_hz": f[m], "orig_log10_psd": np.mean(p_orig, axis=0),
-        "whitened_log10_psd": np.mean(p_whit, axis=0), "sham_log10_psd": np.mean(p_sham, axis=0),
+        "whitened_log10_psd": np.mean(p_whit, axis=0), "matched_sham_log10_psd": np.mean(p_sham, axis=0),
     }).to_csv(out_dir / "psd_whitening_verification.csv", index=False)
     (out_dir / "spectral_quantification.json").write_text(json.dumps({
         "n_segments": int(len(samp_idx)),
-        "rms_centered_log10_shift_whiten": round(float(np.mean(rms_w)), 4),
-        "rms_centered_log10_shift_sham": round(float(np.mean(rms_s)), 4),
+        "perch_rms_centered_whiten": round(float(np.mean(perch_rms_w)), 4),
+        "perch_rms_centered_matched_sham": round(float(np.mean(perch_rms_s)), 4),
+        "chavg_rms_centered_whiten": round(float(np.mean(chavg_rms_w)), 4),
+        "chavg_rms_centered_matched_sham": round(float(np.mean(chavg_rms_s)), 4),
+        "mean_slope_orig": round(float(np.mean(slopes_o)), 3),
+        "mean_slope_whiten": round(float(np.mean(slopes_w)), 3),
+        "mean_slope_matched_sham": round(float(np.mean(slopes_s)), 3),
         "alpha_prominence_whiten_corr": round(float(stats.pearsonr(ao, aw)[0]), 4),
         "beta_prominence_whiten_corr": round(float(stats.pearsonr(bo, bw)[0]), 4),
     }, indent=2) + "\n")
@@ -447,7 +538,7 @@ def run_paired_whitening_and_sham(tuab_feat_csv: Path, cache_dir: Path, out_dir:
             if mode == "whiten":
                 x = whiten_aperiodic_segment(x, 100.0)
             elif mode == "sham":
-                x = sham_spectral_segment(x, 100.0, rng_seed=20260613 + int(sidx))
+                x = matched_rms_sham_segment(x, 100.0, rng_seed=20260613 + int(sidx))
             x64 = x.astype(np.float64)
             s1 += x64.sum(axis=1); s2 += (x64 * x64).sum(axis=1); cnt += x64.shape[1]
         mu = s1 / cnt
@@ -471,9 +562,8 @@ def run_paired_whitening_and_sham(tuab_feat_csv: Path, cache_dir: Path, out_dir:
             for seed in SEEDS:
                 set_seed(seed)
                 model = build_model(arch, 21).to(device)
-                opt = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
-                sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=2)
-                loss_fn = nn.HuberLoss(delta=5.0 / t_std)
+                opt = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-3)
+                loss_fn = nn.SmoothL1Loss(beta=0.5)
                 for _ in range(2):
                     model.train()
                     for xb, yb in tr_dl:
@@ -483,7 +573,6 @@ def run_paired_whitening_and_sham(tuab_feat_csv: Path, cache_dir: Path, out_dir:
                         loss.backward()
                         torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
                         opt.step()
-                    sched.step()
                 model.eval()
                 with torch.no_grad():
                     vp = np.concatenate([model(xb.to(device)).cpu().numpy() for xb, _ in va_dl]) * t_std + t_mean
@@ -514,10 +603,10 @@ def run_paired_whitening_and_sham(tuab_feat_csv: Path, cache_dir: Path, out_dir:
 
 def main():
     parser = argparse.ArgumentParser(description="Run knee identifiability, unified 5-fold sensitivity, direct baselines, symmetric TDBRAIN checks, and sham whitening.")
-    parser.add_argument("--tuab-feat-csv", type=Path, default=WORKDIR / "features" / "tuab_aligned60s_wide.csv")
-    parser.add_argument("--td-feat-csv", type=Path, default=WORKDIR / "features" / "tdbrain_19ch_features_wide.csv")
+    parser.add_argument("--tuab-feat-csv", type=Path, default=WORKSPACE_DIR / "features" / "tuab_aligned60s_wide.csv")
+    parser.add_argument("--td-feat-csv", type=Path, default=WORKSPACE_DIR / "features" / "tdbrain_19ch_features_wide.csv")
     parser.add_argument("--cache-dir", type=Path, default=TUAB_RAW_CACHE_DIR)
-    parser.add_argument("--out-dir", type=Path, default=WORKDIR / "results" / "sensitivity_and_sham")
+    parser.add_argument("--out-dir", type=Path, default=WORKSPACE_DIR / "results" / "sensitivity_and_sham")
     parser.add_argument("--n-jobs", type=int, default=6)
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
