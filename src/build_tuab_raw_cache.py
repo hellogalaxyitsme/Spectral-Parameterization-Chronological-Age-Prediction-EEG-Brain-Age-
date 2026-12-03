@@ -75,7 +75,7 @@ def main():
                 "record_id": rec["record_id"],
                 "subject_id": rec["subject_id"],
                 "analysis_split": rec["analysis_split"],
-                "source_split": rec.get("source_split", "eval" if rec["analysis_split"] == "test" else "train"),
+                "source_split": str(rec["source_split"]) if pd.notna(rec.get("source_split")) else ("eval" if rec["analysis_split"] == "test" else "train"),
                 "label": rec["label"],
                 "age": rec["age"],
                 "sex": rec["sex"],

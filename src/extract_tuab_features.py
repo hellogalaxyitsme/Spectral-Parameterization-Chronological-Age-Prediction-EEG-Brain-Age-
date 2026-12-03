@@ -240,7 +240,7 @@ def main():
             "record_id": str(rec_id),
             "subject_id": str(first["subject_id"]),
             "analysis_split": str(first["analysis_split"]),
-            "source_split": str(first["source_split"]) if "source_split" in grp.columns else ("eval" if str(first["analysis_split"]) == "test" else "train"),
+            "source_split": str(first["source_split"]) if ("source_split" in grp.columns and pd.notna(first["source_split"])) else ("eval" if str(first["analysis_split"]) == "test" else "train"),
             "label": str(first["label"]),
             "age": int(first["age"]),
             "sex": str(first["sex"]),
